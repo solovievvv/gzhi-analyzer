@@ -20,6 +20,7 @@ class AppWindow(tk.Tk):
         self.configure(bg=styles.BG)
         styles.apply(self)
         self._housing_report_window = None
+        self._bank_result = None
         self._build()
 
     def _build(self):
@@ -76,10 +77,16 @@ class AppWindow(tk.Tk):
     def _show_housing_report(self):
         window = self._housing_report_window
         if window is None or not window.winfo_exists():
-            self._housing_report_window = HousingReportWindow(self)
+            self._housing_report_window = HousingReportWindow(self, self._bank_result)
         else:
             window.deiconify()
             window.lift()
+
+    def _set_housing_result(self, result):
+        self._bank_result = result
+        window = self._housing_report_window
+        if window is not None and window.winfo_exists():
+            window.set_bank_result(result)
 
     def _start(self):
         path = self.file_picker.path
@@ -111,6 +118,7 @@ class AppWindow(tk.Tk):
         self.after(0, self._status_var.set, f"Обработка выписок · {current} из {total}")
 
     def _show_file(self, result):
+        self._set_housing_result(result)
         self.table.populate_file(result)
         if result.status == "ok":
             self.stat_cards.update(result.total_debit, result.total_credit, result.total_difference)
@@ -125,6 +133,7 @@ class AppWindow(tk.Tk):
         self.copy_all_btn.configure(state="normal")
 
     def _show_folder(self, result):
+        self._set_housing_result(result)
         self.table.populate_folder(result)
         self.stat_cards.update(result.total_debit,
                                result.total_credit,

@@ -150,6 +150,9 @@ _ACCOUNT_HEADER = re.compile(r"^(?:расч[её]тный\s+сч[её]т|ном�
 _ACCOUNT_NUMBER = re.compile(r"(?<![0-9])[0-9]{20}(?![0-9])")
 _OPENING_BALANCE = re.compile(r"^(?:вход\w* остаток|остаток на начало)\b")
 _CLOSING_BALANCE = re.compile(r"^(?:исход\w* остаток|остаток на конец)\b")
+_STATEMENT_PERIOD = re.compile(
+    r"(?:период\s*[:：]?\s*(?:с\s+)?|\bс\s+)(\d{1,2}\.\d{1,2}\.\d{2,4})\s+(?:по|до)\s+(\d{1,2}\.\d{1,2}\.\d{2,4})\b"
+)
 _SUMMARY_ROW = re.compile(r"^(?:обороты?|итого|всего оборотов|остаток по сч[её]ту)\b")
 
 
@@ -295,6 +298,31 @@ def _statement_account(sheet, first_header):
     return next(iter(accounts)) if len(accounts) == 1 else None
 
 
+def _statement_end(sheet, first_header):
+    dates = set()
+    for row in range(1, first_header):
+        text = " ".join(normalized_text(cell.value) for cell in sheet[row])
+        for start, end in _STATEMENT_PERIOD.findall(text):
+            start_date, end_date = parse_date(start), parse_date(end)
+            if start_date and end_date and start_date <= end_date:
+                dates.add(end_date)
+    return next(iter(dates)) if len(dates) == 1 else None
+
+
+def _closing_amount(sheet, row, debit, credit, width):
+    for col in range(1, min(debit, credit)):
+        label = normalized_text(_value(sheet, row, col))
+        if _CLOSING_BALANCE.match(label):
+            values = [amount(_value(sheet, row, i)) for i in range(col + 1, width + 1)]
+            if ":" in label:
+                values.append(amount(label.rsplit(":", 1)[-1]))
+            amounts = {cents(value) for value in values if value is not None and abs(value) <= 10**12}
+            nonzero = amounts - {0}
+            if amounts and len(nonzero) <= 1:
+                return next(iter(nonzero), 0)
+    return None
+
+
 def _description(sheet, row, description_col, start_col, width):
     if description_col:
         value = _value(sheet, row, description_col)
@@ -343,6 +371,9 @@ def process_sheet(sheet) -> SheetResult:
     max_row, width = sheet.max_row, sheet.max_column
     has_details = any(not h[3] for h in headers)
     account = _statement_account(sheet, headers[0][0])
+    result.statement_account = account
+    result.closing_date = _statement_end(sheet, headers[0][0])
+    closing_amounts = set()
     raw_d_total = raw_c_total = 0
     block_checks = []
     first_columns = None
@@ -375,6 +406,10 @@ def process_sheet(sheet) -> SheetResult:
             if opens or closes or any(_SUMMARY_ROW.match(label) for label in labels):
                 opening |= opens
                 closing |= closes
+                if closes and result.closing_date:
+                    balance = _closing_amount(sheet, row, debit, credit, width)
+                    if balance is not None:
+                        closing_amounts.add(balance)
                 if any(is_turnover_label(label) for label in labels) and (d is not None or c is not None):
                     turnovers.append((cents(d or 0), cents(c or 0)))
                 result.skipped_rows += 1
@@ -432,6 +467,8 @@ def process_sheet(sheet) -> SheetResult:
 
     result.raw_debit = raw_d_total / 100
     result.raw_credit = raw_c_total / 100
+    if len(closing_amounts) == 1:
+        result.closing_balance_cents = next(iter(closing_amounts))
     if has_details:
         summary = _summary_turnover(sheet, headers, max_row, width)
         overall_totals = set(detached_totals)

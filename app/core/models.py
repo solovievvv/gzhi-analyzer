@@ -41,6 +41,9 @@ class SheetResult:
     declared_debit: Optional[float] = None
     declared_credit: Optional[float] = None
     reconciled: Optional[bool] = None
+    statement_account: Optional[str] = None
+    closing_date: Optional[date] = None
+    closing_balance_cents: Optional[int] = None
 
     @property
     def debit(self) -> float:
