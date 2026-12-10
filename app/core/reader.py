@@ -6,14 +6,18 @@
   - .xls          — пробуем как xlsx (часто переименованные xlsx),
                     затем через xlrd (настоящий бинарный xls)
 """
-from typing import Optional
+from typing import Callable, Optional
 import io
+import os
 import re
+from hashlib import sha256
 import openpyxl
 
 from app.core.models import (
     TransactionRow, SheetResult, AnalysisResult, FolderResult
 )
+from app.core.money import amount, cents, money_sum
+from app.core.reconcile import is_turnover_label
 from app.core.filters import is_deposit_transfer
 from app.core.date_parser import parse_date
 from app.core.deduplicator import deduplicate_folder
@@ -136,297 +140,332 @@ def is_summary_header(*texts: str) -> bool:
     return bool(_SUMMARY_HEADER_RE.search(joined))
 
 
-def find_columns(sheet) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
-    candidates = []
+_DEBIT_HEADER = re.compile(r"^(?:(?:сумма\s+)?по\s+)?деб[еи]т(?:[уа]|овый оборот)?(?:\b|$)")
+_CREDIT_HEADER = re.compile(r"^(?:(?:сумма\s+)?по\s+)?кредит(?:[уа]|овый оборот)?(?:\b|$)")
+_DATE_HEADER = re.compile(r"^дата(?:\b|$)")
+_TRANSACTION_DATE = re.compile(r"операц|проводк|списан|зачислен")
+_DESCRIPTION_HEADER = re.compile(r"^(?:назначение|содержание|описание|примечание|комментарий)\b")
+_DOCUMENT_HEADER = re.compile(r"^(?:[№n]|номер)\s*(?:плат[её]жного\s+)?док(?:умент[а-я]*|[.])?(?:\s|$)")
+_ACCOUNT_HEADER = re.compile(r"^(?:расч[её]тный\s+сч[её]т|номер\s+сч[её]та|выписка\s+по\s+сч[её]ту|лицевой\s+сч[её]т|сч[её]т)\b")
+_ACCOUNT_NUMBER = re.compile(r"(?<![0-9])[0-9]{20}(?![0-9])")
+_OPENING_BALANCE = re.compile(r"^(?:вход\w* остаток|остаток на начало)\b")
+_CLOSING_BALANCE = re.compile(r"^(?:исход\w* остаток|остаток на конец)\b")
+_SUMMARY_ROW = re.compile(r"^(?:обороты?|итого|всего оборотов|остаток по сч[её]ту)\b")
+
+
+def normalized_text(value):
+    return " ".join(value.lower().split()) if isinstance(value, str) else ""
+
+
+def table_headers(sheet):
+    """Шапки с двумя раздельными колонками оборотов."""
+    headers = []
     for row in sheet.iter_rows():
-        d_col = c_col = None
-        d_text = c_text = ""
+        debit = credit = None
         for cell in row:
-            if not (cell.value and isinstance(cell.value, str)):
-                continue
-            v = cell.value.lower()
-            vs = v.strip()
-            # Полные слова «дебит/дебет/кредит», а также аббревиатуры «Дт»/«Кт»
-            # (формат ТБанк) — но аббревиатуры только как ЦЕЛАЯ ячейка, чтобы
-            # не ловить их внутри других слов.
-            if (("дебит" in v or "дебет" in v) or vs in ("дт", "д-т")) and d_col is None:
-                d_col = cell.column; d_text = vs
-            if ("кредит" in v or vs in ("кт", "к-т")) and c_col is None:
-                c_col = cell.column; c_text = vs
-        if d_col and c_col:
-            candidates.append((row[0].row, d_col, c_col, is_summary_header(d_text, c_text)))
-
-    if not candidates:
-        return None, None, None, None
-
-    # Отбрасываем СВОДНЫЕ таблицы («Сумма по … счёта»/«Остаток…»), если есть хотя
-    # бы одна ДЕТАЛЬНАЯ. Порядок таблиц («Таблица 1/2») НЕ используем — он бывает
-    # обратным (в части файлов детальная таблица идёт первой, сводная — второй).
-    detail = [c for c in candidates if not c[3]]
-    use = detail if detail else candidates
-    triples = [(h, d, c) for (h, d, c, _s) in use]
-
-    best_hrow, best_debit, best_credit = _pick_best_candidate(sheet, triples)
-
-    date_col = _find_date_col_in_window(sheet, best_hrow, window=3)
-    if date_col is None:
-        date_col = _find_date_col_by_content(sheet, best_hrow, best_debit, best_credit)
-
-    return best_hrow, date_col, best_debit, best_credit
+            label = normalized_text(cell.value)
+            if (label in ("дт", "д-т") or _DEBIT_HEADER.match(label)) and _prefer_amount_header(label, debit):
+                debit = cell
+            if (label in ("кт", "к-т") or _CREDIT_HEADER.match(label)) and _prefer_amount_header(label, credit):
+                credit = cell
+        if debit is not None and credit is not None and debit.column != credit.column:
+            headers.append((debit.row, debit.column, credit.column,
+                            is_summary_header(normalized_text(debit.value), normalized_text(credit.value))))
+    blocks = []
+    adjacent = []
+    for header in headers:
+        if adjacent and header[0] > adjacent[-1][0] + 1:
+            blocks.append(_choose_adjacent_header(sheet, adjacent, header[0]))
+            adjacent = []
+        adjacent.append(header)
+    if adjacent:
+        blocks.append(_choose_adjacent_header(sheet, adjacent, sheet.max_row + 1))
+    return blocks
 
 
-def _is_valid_amount(value) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, (int, float)):
-        return 0 <= abs(value) <= 1e12
-    if isinstance(value, str):
-        v = to_float(value)
-        if v is not None:
-            return 0 <= abs(v) <= 1e12
-    return False
+def _prefer_amount_header(label, current):
+    return current is None or (label.startswith("сумма") and not normalized_text(current.value).startswith("сумма"))
 
 
-def _pick_best_candidate(sheet, candidates: list) -> tuple:
-    best = candidates[0]
-    best_count = 0
+def _choose_adjacent_header(sheet, headers, next_row):
+    if len(headers) == 1:
+        return headers[0]
+    start = headers[-1][0] + 1
+    end = min(start + 16, next_row)
 
-    for hrow, d_col, c_col in candidates:
-        count = 0
-        for r in range(hrow + 1, sheet.max_row + 1):
-            v_d = sheet.cell(row=r, column=d_col).value
-            v_c = sheet.cell(row=r, column=c_col).value
-            if _is_valid_amount(v_d) or _is_valid_amount(v_c):
-                count += 1
-            elif v_d is None and v_c is None and count > 0:
-                empty_streak = sum(
-                    1 for rr in range(r, min(r + 5, sheet.max_row + 1))
-                    if sheet.cell(row=rr, column=d_col).value is None
-                    and sheet.cell(row=rr, column=c_col).value is None
-                )
-                if empty_streak >= 5:
-                    break
-        if count > best_count:
-            best_count = count
-            best = (hrow, d_col, c_col)
+    def score(header):
+        row, debit, credit, summary = header
+        compatible = 0
+        for index in range(start, end):
+            values = [_value(sheet, index, col) for col in (debit, credit)]
+            amounts = [amount(value) for value in values]
+            if any(value is not None and 0 < abs(value) <= 10**12 for value in amounts) and all(
+                _is_placeholder(value) or (parsed is not None and abs(parsed) <= 10**12)
+                for value, parsed in zip(values, amounts)
+            ):
+                compatible += 1
+        explicit = sum(normalized_text(_value(sheet, row, col)).startswith("сумма") for col in (debit, credit))
+        return compatible, explicit, not summary
 
-    return best
+    return max(headers, key=score)
 
 
-def _find_date_col_in_window(sheet, header_row: int, window: int) -> Optional[int]:
-    start = max(1, header_row - window)
-    end = min(sheet.max_row, header_row + window)
-    for r in range(start, end + 1):
-        for cell in sheet[r]:
-            if cell.value and isinstance(cell.value, str):
-                if "дата" in cell.value.lower():
-                    return cell.column
-    return None
-
-
-def _find_date_col_by_content(sheet, header_row: int,
-                               debit_col: int, credit_col: int) -> Optional[int]:
-    data_start = header_row + 1
-    data_end = min(sheet.max_row, header_row + 35)
-    left_bound = min(debit_col, credit_col)
-
-    date_counts: dict[int, int] = {}
-    total_counts: dict[int, int] = {}
-
-    for r in range(data_start, data_end + 1):
-        for c in range(1, left_bound):
-            val = sheet.cell(row=r, column=c).value
-            if val is None:
-                continue
-            total_counts[c] = total_counts.get(c, 0) + 1
-            if parse_date(val) is not None:
-                date_counts[c] = date_counts.get(c, 0) + 1
-
-    best_col = None
-    best_ratio = 0.5
-
-    for col, count in date_counts.items():
-        total = total_counts.get(col, 0)
-        if total == 0:
+def _header_columns(sheet, row, debit, credit):
+    fields = [None, None, None]
+    date_priority = False
+    for index in (row, row - 1, row + 1):
+        if not 1 <= index <= sheet.max_row:
             continue
-        ratio = count / total
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_col = col
+        if index != row and any(
+            amount(_value(sheet, index, col)) is not None for col in (debit, credit)
+        ):
+            continue
+        for cell in sheet[index]:
+            if cell.column in (debit, credit):
+                continue
+            label = normalized_text(cell.value)
+            for i, pattern in enumerate((_DATE_HEADER, _DESCRIPTION_HEADER, _DOCUMENT_HEADER)):
+                priority = i == 0 and bool(_TRANSACTION_DATE.search(label))
+                if (fields[i] is None or (priority and not date_priority)) and pattern.match(label):
+                    fields[i] = cell.column
+                    if i == 0:
+                        date_priority = priority
+    return fields
 
-    return best_col
+
+def _value(sheet, row, col):
+    return sheet.cell(row=row, column=col).value if col else None
 
 
-# ── Вспомогательные функции ───────────────────────────────────────────────────
+def _looks_like_date(value):
+    return not isinstance(value, str) or bool(re.match(r"^\s*\d{1,4}[.,/\-]\d", value))
 
-def is_column_numbering_row(debit_raw, credit_raw) -> bool:
-    def small_int(v) -> bool:
-        if isinstance(v, (int, float)):
-            return float(v).is_integer() and 1 <= v <= 50
-        if isinstance(v, str):
-            s = v.strip()
-            return s.isdigit() and 1 <= int(s) <= 50
+
+def _detect_date_column(sheet, start, end, width, debit, credit):
+    counts = {}
+    for col in range(1, width + 1):
+        if col in (debit, credit):
+            continue
+        values = [_value(sheet, r, col) for r in range(start, min(end + 1, start + 35))]
+        values = [value for value in values if value is not None and value != ""]
+        matches = sum(_looks_like_date(value) and parse_date(value) is not None for value in values)
+        if matches > len(values) / 2:
+            counts[col] = (matches, matches / len(values))
+    return max(counts, key=counts.get) if counts else None
+
+
+def find_columns(sheet) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    headers = table_headers(sheet)
+    if not headers:
+        return None, None, None, None
+    row, debit, credit, _ = next((h for h in headers if not h[3]), headers[0])
+    date, _, _ = _header_columns(sheet, row, debit, credit)
+    if date is None:
+        date = _detect_date_column(sheet, row + 1, sheet.max_row, sheet.max_column, debit, credit)
+    return row, date, debit, credit
+
+
+def _is_placeholder(value):
+    # Некоторые выгрузки оставляют в пустой колонке суммы десятичный разделитель.
+    return value is None or (isinstance(value, str) and value.strip() in ("", "-", "—", "–", ","))
+
+
+def _is_numbering(sheet, row, width, debit, credit):
+    left, right = amount(_value(sheet, row, debit)), amount(_value(sheet, row, credit))
+    if left is None or right is None or left == right or min(left, right) < 1 or max(left, right) > max(width, 50):
         return False
-    return small_int(debit_raw) and small_int(credit_raw)
+    values = [_value(sheet, row, col) for col in range(1, width + 1)]
+    values = [amount(value) for value in values if not _is_placeholder(value)]
+    return (len(values) > 2 and all(value is not None and value == int(value) for value in values)
+            and values == list(range(int(values[0]), int(values[0]) + len(values))))
 
 
-def is_label(value) -> bool:
-    if value is None or isinstance(value, (int, float)):
-        return False
-    if not isinstance(value, str):
-        return False
-    s = value.strip()
-    if not s or s in ("-", "—"):
-        return False
-    cleaned = s.replace("\xa0", "").replace(" ", "").replace(",", ".")
-    if "-" in cleaned:
-        parts = cleaned.split("-")
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            return False
-    try:
-        float(cleaned)
-        return False
-    except ValueError:
-        return True
+def _statement_account(sheet, first_header):
+    accounts = set()
+    for row in range(1, first_header):
+        cells = [str(cell.value or "") for cell in sheet[row]]
+        for i, cell in enumerate(cells):
+            if _ACCOUNT_HEADER.match(normalized_text(cell)):
+                match = _ACCOUNT_NUMBER.search(cell)
+                if match is None:
+                    following = next((value for value in cells[i + 1:] if value.strip()), "")
+                    match = _ACCOUNT_NUMBER.fullmatch(following.strip())
+                if match:
+                    accounts.add(match.group())
+    return next(iter(accounts)) if len(accounts) == 1 else None
 
 
-def to_float(value) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        s = value.strip()
-        if not s or s in ("-", "—"):
-            return None
-        if "-" in s:
-            parts = s.split("-")
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                return float(f"{parts[0]}.{parts[1]}")
-            return None
-        cleaned = s.replace("\xa0", "").replace(" ", "").replace(",", ".")
-        try:
-            return float(cleaned)
-        except ValueError:
-            return None
-    return None
+def _description(sheet, row, description_col, start_col, width):
+    if description_col:
+        value = _value(sheet, row, description_col)
+        return str(value).strip() if value is not None else ""
+    return " ".join(
+        value.strip() for col in range(start_col, width + 1)
+        if isinstance(value := _value(sheet, row, col), str) and value.strip()
+    )
 
 
-def get_description(sheet, row_idx: int, start_col: int) -> str:
-    parts = []
-    for col in range(start_col, sheet.max_column + 1):
-        val = sheet.cell(row=row_idx, column=col).value
-        if val is not None and isinstance(val, str) and val.strip():
-            parts.append(val.strip())
-    return " ".join(parts)
+def _summary_turnover(sheet, headers, max_row, width):
+    found = []
+    for i, (row, debit, credit, summary) in enumerate(headers):
+        if not summary:
+            continue
+        end = headers[i + 1][0] if i + 1 < len(headers) else max_row + 1
+        for index in range(row + 1, min(row + 5, end)):
+            if _is_numbering(sheet, index, width, debit, credit):
+                continue
+            d, c = amount(_value(sheet, index, debit)), amount(_value(sheet, index, credit))
+            if d is not None or c is not None:
+                found.append((cents(d or 0), cents(c or 0)))
+                break
+    return found[0] if len(set(found)) == 1 else None
 
 
-# Строки-итоги банка, у которых подпись стоит СЛЕВА от колонок сумм,
-# а число — в самих колонках дебит/кредит. Их нельзя считать транзакциями.
-_SUMMARY_ROW_RE = re.compile(
-    r"^\s*(оборот|вход\w*\s+остаток|исход\w*\s+остаток|итого|остаток\s+по\s+сч)",
-    re.IGNORECASE,
-)
+def _unlabelled_tail(sheet, transactions, columns, width):
+    tail = []
+    for transaction in reversed(transactions):
+        if transaction.date is not None:
+            return tail
+        if any(not _is_placeholder(_value(sheet, transaction.row_idx, col))
+               for col in range(1, width + 1) if col not in columns):
+            return []
+        tail.append(transaction)
+    return []
 
-
-def is_summary_row(sheet, row_idx: int, left_bound: int) -> bool:
-    """
-    True если строка — итоговая/остаточная строка банка
-    («Оборот», «Оборот за период», «Входящий/Исходящий остаток», «Итого»,
-    «Остаток по счёту»), подпись которой находится в столбцах ЛЕВЕЕ сумм.
-    У обычной транзакции слева стоит дата/номер, а не такое слово.
-    """
-    for col in range(1, max(1, left_bound)):
-        v = sheet.cell(row=row_idx, column=col).value
-        if isinstance(v, str) and _SUMMARY_ROW_RE.match(v.strip()):
-            return True
-    return False
-
-
-# ── Обработка листа ───────────────────────────────────────────────────────────
 
 def process_sheet(sheet) -> SheetResult:
     result = SheetResult(sheet_name=sheet.title)
-
-    header_row, date_col, debit_col, credit_col = find_columns(sheet)
-    if header_row is None:
+    headers = table_headers(sheet)
+    if not headers:
         result.error = "Столбцы 'Дебит' и 'Кредит' не найдены"
         return result
 
-    desc_start_col = max(date_col or 0, debit_col, credit_col) + 1
-    data_start = header_row + 1
+    max_row, width = sheet.max_row, sheet.max_column
+    has_details = any(not h[3] for h in headers)
+    account = _statement_account(sheet, headers[0][0])
+    raw_d_total = raw_c_total = 0
+    block_checks = []
+    first_columns = None
+    detached_totals = []
+    previous_dated = False
 
-    if is_column_numbering_row(
-        sheet.cell(row=data_start, column=debit_col).value,
-        sheet.cell(row=data_start, column=credit_col).value,
-    ):
-        data_start += 1
-
-    left_bound = min(debit_col, credit_col)
-
-    for row_idx in range(data_start, sheet.max_row + 1):
-        raw_d = sheet.cell(row=row_idx, column=debit_col).value
-        raw_c = sheet.cell(row=row_idx, column=credit_col).value
-
-        # Строка-итог банка («Оборот»/«Исходящий остаток»/«Итого»): подпись слева,
-        # число в колонках сумм. Не транзакция — пропускаем (иначе перечёт ×2–3).
-        if is_summary_row(sheet, row_idx, left_bound):
-            result.skipped_rows += 1
+    for i, (header, debit, credit, is_summary) in enumerate(headers):
+        if has_details and is_summary:
             continue
+        end = headers[i + 1][0] - 1 if i + 1 < len(headers) else max_row
+        date_col, purpose_col, doc_col = _header_columns(sheet, header, debit, credit)
+        if date_col is None:
+            date_col = _detect_date_column(sheet, header + 1, end, width, debit, credit)
+        desc_start = max(date_col or 0, debit, credit) + 1
+        raw_d = raw_c = 0
+        turnovers = []
+        opening = closing = dated = False
+        initial_rows, initial_excluded = len(result.transactions), result.excluded_rows
 
-        # Строка нумерации столбцов (1,2,…) — может встречаться и в середине листа
-        # при нескольких таблицах-блоках.
-        if is_column_numbering_row(raw_d, raw_c):
-            result.skipped_rows += 1
+        for row in range(header + 1, end + 1):
+            d_value = _value(sheet, row, debit)
+            c_value = _value(sheet, row, credit)
+            d, c = amount(d_value), amount(c_value)
+            date_value = _value(sheet, row, date_col)
+            tx_date = parse_date(date_value) if _looks_like_date(date_value) else None
+            labels = [normalized_text(_value(sheet, row, col)) for col in range(1, min(debit, credit))
+                      if tx_date is None or col != purpose_col]
+            opens = any(_OPENING_BALANCE.match(label) for label in labels)
+            closes = any(_CLOSING_BALANCE.match(label) for label in labels)
+            if opens or closes or any(_SUMMARY_ROW.match(label) for label in labels):
+                opening |= opens
+                closing |= closes
+                if any(is_turnover_label(label) for label in labels) and (d is not None or c is not None):
+                    turnovers.append((cents(d or 0), cents(c or 0)))
+                result.skipped_rows += 1
+                continue
+
+            if tx_date is None and (turnovers or _is_numbering(sheet, row, width, debit, credit)):
+                result.skipped_rows += 1
+                continue
+            if (d is None and not _is_placeholder(d_value)) or (c is None and not _is_placeholder(c_value)):
+                result.skipped_rows += 1
+                continue
+            if d is not None and abs(d) > 10**12:
+                d = None
+            if c is not None and abs(c) > 10**12:
+                c = None
+            if d is None and c is None:
+                result.skipped_rows += 1
+                continue
+
+            d_cents, c_cents = cents(d or 0), cents(c or 0)
+            dated |= tx_date is not None
+            raw_d += d_cents
+            raw_c += c_cents
+            description = _description(sheet, row, purpose_col, desc_start, width)
+            if is_deposit_transfer(description):
+                result.excluded_rows += 1
+                continue
+            doc = _value(sheet, row, doc_col)
+            if isinstance(doc, float) and doc.is_integer():
+                doc = int(doc)
+            result.transactions.append(TransactionRow(
+                date=tx_date,
+                debit=d_cents / 100,
+                credit=c_cents / 100,
+                description=description,
+                row_idx=row,
+                account=account,
+                document_id=str(doc).strip() if doc is not None else None,
+            ))
+
+        unique_turnovers = set(turnovers)
+        declared = next(iter(unique_turnovers)) if len(unique_turnovers) == 1 else None
+        if previous_dated and not dated and opening and closing and declared is not None:
+            # Отдельная таблица остатков и оборотов после таблицы операций.
+            del result.transactions[initial_rows:]
+            result.excluded_rows = initial_excluded
+            detached_totals.append(declared)
             continue
+        previous_dated |= dated
+        raw_d_total += raw_d
+        raw_c_total += raw_c
+        if first_columns is None:
+            first_columns = debit, credit
+        block_checks.append(((raw_d, raw_c), declared))
 
-        if is_label(raw_d) or is_label(raw_c):
-            result.skipped_rows += 1
-            continue
-
-        d = to_float(raw_d)
-        c = to_float(raw_c)
-
-        # Значение > 10¹² — это не сумма операции, а номер счёта/реквизит,
-        # ошибочно попавший в колонку (даёт мусор вроде дебета ~3·10¹⁹).
-        if d is not None and abs(d) > 1e12:
-            d = None
-        if c is not None and abs(c) > 1e12:
-            c = None
-
-        if d is None and c is None:
-            result.skipped_rows += 1
-            continue
-
-        # Оборот операций ДО исключения вкладов — для сверки с оборотом банка.
-        result.raw_debit += d or 0.0
-        result.raw_credit += c or 0.0
-
-        description = get_description(sheet, row_idx, desc_start_col)
-        if is_deposit_transfer(description):
-            result.excluded_rows += 1
-            continue
-
-        tx_date = None
-        if date_col:
-            tx_date = parse_date(sheet.cell(row=row_idx, column=date_col).value)
-
-        result.transactions.append(TransactionRow(
-            date=tx_date,
-            debit=d or 0.0,
-            credit=c or 0.0,
-            description=description,
-            row_idx=row_idx,
-        ))
-
-    # Самопроверка: сверяем raw-оборот с задекларированным оборотом банка из файла.
-    from app.core.reconcile import find_declared_turnover, reconcile
-    result.declared_debit, result.declared_credit = find_declared_turnover(
-        sheet, debit_col, credit_col)
-    result.reconciled = reconcile(
-        result.raw_debit, result.raw_credit,
-        result.declared_debit, result.declared_credit)
-
+    result.raw_debit = raw_d_total / 100
+    result.raw_credit = raw_c_total / 100
+    if has_details:
+        summary = _summary_turnover(sheet, headers, max_row, width)
+        overall_totals = set(detached_totals)
+        if summary is not None:
+            overall_totals.add(summary)
+        if len(overall_totals) > 1:
+            result.reconciled = False
+            return result
+        overall = next(iter(overall_totals), None)
+        if len(block_checks) == 1:
+            raw, declared = block_checks[0]
+            bank = overall if overall is not None else declared
+            if bank is not None and (declared is None or declared == bank) and raw != bank:
+                # В некоторых выгрузках за операциями идут числа без реквизитов строки.
+                tail = _unlabelled_tail(sheet, result.transactions, first_columns, width)
+                adjusted = (raw[0] - sum(cents(tx.debit) for tx in tail),
+                            raw[1] - sum(cents(tx.credit) for tx in tail))
+                if tail and adjusted == bank:
+                    del result.transactions[-len(tail):]
+                    result.skipped_rows += len(tail)
+                    raw_d_total, raw_c_total = adjusted
+                    result.raw_debit, result.raw_credit = raw_d_total / 100, raw_c_total / 100
+                    block_checks[0] = adjusted, declared
+        checks = [raw == declared for raw, declared in block_checks if declared is not None]
+        if len(checks) == len(block_checks):
+            bank_d = sum(declared[0] for _, declared in block_checks)
+            bank_c = sum(declared[1] for _, declared in block_checks)
+            result.declared_debit, result.declared_credit = bank_d / 100, bank_c / 100
+            result.reconciled = all(checks) and (overall is None or overall == (bank_d, bank_c))
+        elif overall is not None:
+            result.declared_debit, result.declared_credit = overall[0] / 100, overall[1] / 100
+            result.reconciled = all(checks) and overall == (raw_d_total, raw_c_total)
+        elif False in checks:
+            result.reconciled = False
     return result
 
 
@@ -451,38 +490,54 @@ def process_file(filepath: str) -> AnalysisResult:
         raise RuntimeError(f"Не удалось открыть файл: {e}")
 
     result = AnalysisResult(filepath=filepath)
-    for name in wb.sheetnames:
-        result.sheets.append(process_sheet(wb[name]))
+    for sheet in wb.worksheets:
+        result.sheets.append(process_sheet(sheet))
     return result
 
 
 SUPPORTED_EXT = (".xlsx", ".xlsm", ".xls", ".xml", ".docx", ".doc", ".pdf")
 
 
-def process_folder(folderpath: str) -> FolderResult:
-    import os
+def process_folder(folderpath: str, progress: Optional[Callable[[int, int], None]] = None) -> FolderResult:
     result = FolderResult(folderpath=folderpath)
-    files = sorted([
-        os.path.join(folderpath, f)
-        for f in os.listdir(folderpath)
-        if f.lower().endswith(SUPPORTED_EXT) and not f.startswith("~$")
-    ])
-    if not files:
+
+    def record_walk_error(error):
+        result.files.append(AnalysisResult(filepath=error.filename or folderpath, error=str(error)))
+
+    files = sorted(
+        os.path.join(root, name)
+        for root, _, names in os.walk(folderpath, onerror=record_walk_error)
+        for name in names
+        if name.lower().endswith(SUPPORTED_EXT) and not name.startswith("~$")
+        and not os.path.islink(os.path.join(root, name))
+    )
+    if not files and not result.files:
         raise RuntimeError(
             "В папке не найдено поддерживаемых файлов (xlsx, xls, xml, docx, doc, pdf)"
         )
-    for filepath in files:
+    total = len(files)
+    if progress:
+        progress(0, total)
+    for index, filepath in enumerate(files, start=1):
         # Ошибка одного файла не должна ломать обработку всей папки: ловим её
         # и помечаем файл ошибкой чтения, продолжая с остальными.
         try:
-            result.files.append(process_file(filepath))
+            parsed = process_file(filepath)
+            with open(filepath, "rb") as stream:
+                fingerprint = sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    fingerprint.update(chunk)
+            parsed.fingerprint = fingerprint.hexdigest()
+            result.files.append(parsed)
         except Exception as e:
             ar = AnalysisResult(filepath=filepath, error=str(e))
             result.files.append(ar)
+        if progress and (index == total or index % 20 == 0):
+            progress(index, total)
     # Фиксируем итоги БЕЗ дедупликации до того, как дедупликатор изменит
     # транзакции — чтобы показать оба итога (с дедупом / без) для прозрачности.
-    result.raw_debit = sum(f.total_debit for f in result.files)
-    result.raw_credit = sum(f.total_credit for f in result.files)
+    result.raw_debit = money_sum(f.total_debit for f in result.files)
+    result.raw_credit = money_sum(f.total_credit for f in result.files)
     deduplicate_folder(result)
     return result
 
@@ -498,13 +553,14 @@ def _detect_kind(filepath: str) -> str:
     ext = filepath.lower().rsplit(".", 1)[-1] if "." in filepath else ""
     try:
         with open(filepath, "rb") as f:
-            head = f.read(8)
+            head = f.read(128)
     except Exception:
         head = b""
 
-    if ext == "xml" or head[:5] == b"<?xml":
+    prefix = head.removeprefix(b"\xef\xbb\xbf").lstrip()
+    if prefix.startswith((b"<?xml", b"<Workbook")):
         return "xml"
-    if ext == "pdf" or head[:4] == b"%PDF":
+    if prefix.startswith(b"%PDF"):
         return "pdf"
     if head[:2] == b"PK":
         # OOXML: различаем Word (docx) и Excel (xlsx) по содержимому архива
@@ -519,6 +575,8 @@ def _detect_kind(filepath: str) -> str:
         except Exception:
             pass
         return "table"
+    if ext in ("xml", "pdf"):
+        return ext
     if ext in ("docx", "doc"):
         # Не ZIP в начале (напр. старый бинарный .doc) — отдаём docx-ридеру,
         # он вернёт понятную ошибку обработки, а не исключение.

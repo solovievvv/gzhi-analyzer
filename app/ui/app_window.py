@@ -4,6 +4,7 @@ from tkinter import messagebox
 import threading
 
 from app.ui import styles
+from app.ui.housing_report_window import HousingReportWindow
 from app.ui.widgets.file_picker import FilePicker
 from app.ui.widgets.stat_cards import StatCards
 from app.ui.widgets.results_table import ResultsTable, ICON_SUCCESS, COPY_REVERT_MS
@@ -18,6 +19,7 @@ class AppWindow(tk.Tk):
         self.minsize(720, 500)
         self.configure(bg=styles.BG)
         styles.apply(self)
+        self._housing_report_window = None
         self._build()
 
     def _build(self):
@@ -29,7 +31,7 @@ class AppWindow(tk.Tk):
                  font=("Segoe UI", 13, "bold"),
                  bg=styles.BG, fg=styles.TEXT).pack(anchor="w")
         tk.Label(pad,
-                 text="Загрузите Excel или XML файл / папку — приложение найдёт столбцы и подсчитает итоги.",
+                 text="Выберите файл выписки или папку — приложение найдёт столбцы и подсчитает итоги.",
                  bg=styles.BG, fg=styles.MUTED,
                  font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 12))
 
@@ -47,10 +49,6 @@ class AppWindow(tk.Tk):
         self.analyze_btn.pack(side="left")
 
         self._status_var = tk.StringVar()
-        tk.Label(btn_row, textvariable=self._status_var,
-                 bg=styles.BG, fg=styles.MUTED,
-                 font=("Segoe UI", 9)).pack(side="left", padx=12)
-
         # Кнопка «Копировать всё» — справа
         self._copy_all_var = tk.StringVar(value="Копировать всё")
         self.copy_all_btn = ttk.Button(btn_row,
@@ -59,6 +57,11 @@ class AppWindow(tk.Tk):
                                        command=self._copy_all,
                                        state="disabled")
         self.copy_all_btn.pack(side="right")
+        ttk.Button(btn_row, text="Отчёты по домам", style="Browse.TButton",
+                   command=self._show_housing_report).pack(side="right", padx=(0, 8))
+        tk.Label(btn_row, textvariable=self._status_var,
+                 bg=styles.BG, fg=styles.MUTED,
+                 font=("Segoe UI", 9)).pack(side="left", padx=12)
 
         # Карточки
         self.stat_cards = StatCards(pad)
@@ -69,6 +72,14 @@ class AppWindow(tk.Tk):
         self.table.pack(fill="both", expand=True)
 
     # ── Рассчитать ────────────────────────────────────────────────────────────
+
+    def _show_housing_report(self):
+        window = self._housing_report_window
+        if window is None or not window.winfo_exists():
+            self._housing_report_window = HousingReportWindow(self)
+        else:
+            window.deiconify()
+            window.lift()
 
     def _start(self):
         path = self.file_picker.path
@@ -91,18 +102,25 @@ class AppWindow(tk.Tk):
                 result = process_file(path)
                 self.after(0, self._show_file, result)
             else:
-                result = process_folder(path)
+                result = process_folder(path, self._folder_progress)
                 self.after(0, self._show_folder, result)
         except Exception as e:
             self.after(0, self._error, str(e))
 
+    def _folder_progress(self, current, total):
+        self.after(0, self._status_var.set, f"Обработка выписок · {current} из {total}")
+
     def _show_file(self, result):
         self.table.populate_file(result)
-        self.stat_cards.update(result.total_debit,
-                               result.total_credit,
-                               result.total_difference)
+        if result.status == "ok":
+            self.stat_cards.update(result.total_debit, result.total_credit, result.total_difference)
         n = len(result.sheets)
-        self._status_var.set(f"Готово · {n} лист{'ов' if n != 1 else ''}")
+        status = result.status_label
+        if result.status == "ok":
+            status = result.reconcile_label
+            if result.has_errors:
+                status += " · неполный результат"
+        self._status_var.set(f"{status} · листов: {n}")
         self.analyze_btn.configure(state="normal")
         self.copy_all_btn.configure(state="normal")
 
@@ -111,14 +129,16 @@ class AppWindow(tk.Tk):
         self.stat_cards.update(result.total_debit,
                                result.total_credit,
                                result.total_difference)
-        n = len(result.files)
-        status = f"Готово · {n} файл{'ов' if n % 10 != 1 or n % 100 == 11 else ''} обработано"
-        # Прозрачность дедупа: карточки показывают итог С дедупом, здесь — итог
-        # БЕЗ дедупа и сколько дублей убрано (вариант B).
+        files = result.files
+        calculated = sum(file.status == "ok" for file in files)
+        needs_review = sum(file.status != "ok" or file.has_errors or file.reconciled is not True
+                           or file.possible_duplicate_count > 0 for file in files)
+        status = f"Файлов: {len(files)} · посчитано: {calculated} · к проверке: {needs_review}"
         if result.total_deduplicated:
-            status += (f"  ·  без дедупа: К {result.raw_total_credit:,.2f}"
-                       f" / Д {result.raw_total_debit:,.2f}"
-                       f"  (убрано дублей: {result.total_deduplicated})")
+            raw_debit = f"{result.raw_total_debit:,.2f}".replace(",", " ").replace(".", ",")
+            raw_credit = f"{result.raw_total_credit:,.2f}".replace(",", " ").replace(".", ",")
+            status += (f"\nДо удаления повторов · дебет {raw_debit} · кредит {raw_credit}"
+                       f" · удалено: {result.total_deduplicated}")
         self._status_var.set(status)
         self.analyze_btn.configure(state="normal")
         self.copy_all_btn.configure(state="normal")

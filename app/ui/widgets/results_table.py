@@ -12,6 +12,7 @@
 """
 import tkinter as tk
 import tkinter.ttk as ttk
+from pathlib import Path
 
 from app.ui import styles
 from app.core.models import AnalysisResult, FolderResult
@@ -81,8 +82,10 @@ class ResultsTable(tk.Frame):
     def _build(self):
         col_ids = tuple(c[0] for c in self._COLS)
         self.tree = ttk.Treeview(self, columns=col_ids,
-                                 show="headings", style="Results.Treeview",
+                                 show="tree headings", style="Results.Treeview",
                                  selectmode="browse")
+
+        self.tree.column("#0", width=33, minwidth=33, stretch=False)
 
         for col_id, header, width, anchor in self._COLS:
             self.tree.heading(col_id, text=header)
@@ -126,6 +129,9 @@ class ResultsTable(tk.Frame):
 
     def populate_file(self, result: AnalysisResult):
         self.clear()
+        if result.error:
+            self._insert("", self._make_row(result.filename, "—", "—", "—", "—", "—",
+                         f"✗ {result.error}", show_copy=False), ("error",))
         for i, sheet in enumerate(result.sheets):
             tag = "error" if sheet.error else ("alt" if i % 2 else "ok")
             if sheet.error:
@@ -137,7 +143,7 @@ class ResultsTable(tk.Frame):
                     sheet.sheet_name,
                     _fmt(sheet.debit), _fmt(sheet.credit),
                     _fmt(sheet.difference),
-                    str(sheet.excluded_rows), "—", "✓ ОК")
+                    str(sheet.excluded_rows), "—", self._sheet_status(sheet))
             self._insert("", vals, (tag,))
 
         self._insert("", self._make_row(
@@ -169,7 +175,7 @@ class ResultsTable(tk.Frame):
                     status = "⚠ не сошлось — проверить"
                     file_tag = "dedup_warn"   # оранжевый — привлечь внимание
                 else:
-                    status = "✓ посчитано"
+                    status = "— Нет сверки"
                     file_tag = "dedup_warn" if dedup_count else "file_row"
             else:
                 # Ошибка чтения или нет операций — сумм нет, показываем прочерки.
@@ -179,11 +185,21 @@ class ResultsTable(tk.Frame):
                 file_tag = "error" if st == "read_error" else "sheet_row"
 
             node = self._insert("", self._make_row(
-                f"📄 {file_result.filename}",
+                str(Path(file_result.filepath).relative_to(result.folderpath)),
                 d_s, c_s, diff_s,
                 "", dedup_label, status,
                 show_copy=(st == "ok"),
             ), (file_tag,), open_=False)
+
+            if file_result.has_errors and st == "ok":
+                values = list(self.tree.item(node, "values"))
+                values[-1] += " · неполный результат"
+                self.tree.item(node, values=values)
+            if file_result.possible_duplicate_count:
+                self._insert(node, self._make_row(
+                    f"Возможные повторы: {file_result.possible_duplicate_count}",
+                    "", "", "", "", "", "Нужна проверка", show_copy=False,
+                ), ("dedup_warn",))
 
             # Файловая ошибка чтения (файл не открылся) — показываем причину.
             if file_result.error:
@@ -204,7 +220,7 @@ class ResultsTable(tk.Frame):
                         f"  └ {sheet.sheet_name}",
                         _fmt(sheet.debit), _fmt(sheet.credit),
                         _fmt(sheet.difference),
-                        str(sheet.excluded_rows), "—", "")
+                        str(sheet.excluded_rows), "—", self._sheet_status(sheet))
                 self._insert(node, s_vals, (tag,))
 
             if file_result.deduplicated:
@@ -222,11 +238,21 @@ class ResultsTable(tk.Frame):
                     ), ("dedup_warn",))
 
         self._insert("", self._make_row(
-            "ИТОГО ПО ПАПКЕ (без дублей)",
+            "ИТОГО ПО ПАПКЕ",
             _fmt(result.total_debit), _fmt(result.total_credit),
             _fmt(result.total_difference),
             "", str(result.total_deduplicated) if result.total_deduplicated else "—", "",
         ), ("total",))
+
+    @staticmethod
+    def _sheet_status(sheet):
+        if sheet.reconciled is False:
+            return "⚠ Не сошлось"
+        if sheet.reconciled is True:
+            return "✓ Сверено"
+        if not sheet.transactions and not sheet.excluded_rows:
+            return "Нет операций"
+        return "— Нет сверки"
 
     def clear(self):
         for jobs in self._revert_jobs.values():
@@ -243,7 +269,7 @@ class ResultsTable(tk.Frame):
     def _on_click(self, event: tk.Event):
         col = self.tree.identify_column(event.x)   # "#1", "#2", …
         row = self.tree.identify_row(event.y)
-        if not row:
+        if not row or not col:
             return
 
         col_num = int(col.lstrip("#")) - 1          # 0-based

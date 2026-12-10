@@ -1,67 +1,58 @@
-"""
-Дедупликация транзакций при обработке нескольких файлов.
+"""Удаление подтверждённых повторов между выписками."""
+from collections import Counter
+from pathlib import Path
 
-Ключ уникальности: (date, round(debit, 2), round(credit, 2))
-- Строки без даты никогда не дедуплицируются
-- Побеждает первый файл по порядку обработки (алфавитный порядок)
-- Все исключённые дубликаты сохраняются в AnalysisResult.deduplicated
-  для последующей проверки
-"""
-from typing import Optional
-from datetime import date
-
-from app.core.models import (
-    AnalysisResult, FolderResult, TransactionRow, DeduplicatedRow
-)
+from app.core.models import DeduplicatedRow, FolderResult
+from app.core.money import cents
 
 
-def _make_key(t: TransactionRow) -> Optional[tuple]:
-    """
-    Ключ дедупликации. None если дата отсутствует —
-    такие строки всегда сохраняются.
-    """
-    if t.date is None:
-        return None
-    return (t.date, round(t.debit, 2), round(t.credit, 2))
+def deduplicate_folder(result: FolderResult) -> FolderResult:
+    fingerprints = {}
+    seen = Counter()
+    origins = {}
+    possible = set()
 
+    for file in result.files:
+        path = Path(file.filepath)
+        relative = str(path.relative_to(result.folderpath))
+        accounts = {row.account for sheet in file.sheets for row in sheet.transactions}
+        scope = next(iter(accounts)) if len(accounts) == 1 and None not in accounts else path.parent
+        file_key = (scope, file.fingerprint)
+        identical = fingerprints.get(file_key) if file.fingerprint else None
+        current = Counter()
+        current_possible = set()
 
-def deduplicate_folder(folder_result: FolderResult) -> FolderResult:
-    """
-    Проходит по всем файлам в папке и убирает дублирующиеся строки.
-    Модифицирует объекты AnalysisResult на месте:
-      - из SheetResult.transactions убираются дубликаты
-      - в AnalysisResult.deduplicated добавляются исключённые строки
-
-    Порядок файлов важен: первый файл имеет приоритет.
-    """
-    seen: dict[tuple, str] = {}  # key → filename первого вхождения
-
-    for file_result in folder_result.files:
-        for sheet in file_result.sheets:
-            if sheet.error:
-                continue
-
-            unique_transactions = []
-            for t in sheet.transactions:
-                key = _make_key(t)
-
-                if key is None:
-                    # Нет даты — берём всегда
-                    unique_transactions.append(t)
+        for sheet in file.sheets:
+            kept = []
+            for row in sheet.transactions:
+                if identical:
+                    file.deduplicated.append(DeduplicatedRow(row, relative, identical))
                     continue
 
-                if key not in seen:
-                    # Первое вхождение — запоминаем и берём
-                    seen[key] = file_result.filename
-                    unique_transactions.append(t)
+                amounts = (row.date, cents(row.debit), cents(row.credit))
+                if row.date:
+                    weak_key = (row.account or path.parent, amounts)
+                    current_possible.add(weak_key)
                 else:
-                    # Дубликат — исключаем и логируем
-                    file_result.deduplicated.append(DeduplicatedRow(
-                        row=t,
-                        source_file=file_result.filename,
-                        original_file=seen[key],
-                    ))
+                    weak_key = None
 
-            sheet.transactions = unique_transactions
+                if row.date and row.account and row.document_id not in (None, "", "-", "—"):
+                    key = (row.account, row.document_id, amounts, " ".join(row.description.casefold().split()))
+                    current[key] += 1
+                    if current[key] <= seen[key]:
+                        file.deduplicated.append(DeduplicatedRow(row, relative, origins[key]))
+                        continue
+                    origins.setdefault(key, relative)
 
-    return folder_result
+                if weak_key in possible:
+                    file.possible_duplicate_count += 1
+                kept.append(row)
+            sheet.transactions = kept
+
+        if file.fingerprint:
+            fingerprints.setdefault(file_key, relative)
+        for key, count in current.items():
+            seen[key] = max(seen[key], count)
+        possible.update(current_possible)
+
+    return result

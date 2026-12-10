@@ -3,7 +3,7 @@ set -e
 echo "=== Сборка macOS .dmg ==="
 
 echo "[1/4] Устанавливаем зависимости..."
-pip install pyinstaller openpyxl
+python -m pip install pyinstaller -r requirements.txt
 
 echo "[2/4] Устанавливаем create-dmg..."
 brew install create-dmg
@@ -21,7 +21,7 @@ create-dmg \
   --hide-extension "AnalyzDebitCredit.app" \
   --app-drop-link 425 190 \
   "dist/AnalyzDebitCredit.dmg" \
-  "dist/AnalyzDebitCredit.app" || true
+  "dist/AnalyzDebitCredit.app"
 
 echo ""
 echo "Готово! Файл: dist/AnalyzDebitCredit.dmg"

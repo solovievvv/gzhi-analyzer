@@ -27,11 +27,8 @@ def parse_docx_file(filepath: str) -> AnalysisResult:
     try:
         from docx import Document
         doc = Document(filepath)
-    except Exception as e:
-        sr = SheetResult(sheet_name="Word")
-        sr.error = f"не удалось открыть Word-документ: {e}"
-        result.sheets.append(sr)
-        return result
+    except Exception as error:
+        return AnalysisResult(filepath=filepath, error=f"Не удалось прочитать Word: {error}")
 
     for i, table in enumerate(doc.tables):
         rows2d = _table_to_rows(table)

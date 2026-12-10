@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Optional
 
+from app.core.money import cents, money_sum
+
 
 @dataclass
 class TransactionRow:
@@ -10,7 +12,9 @@ class TransactionRow:
     debit: float
     credit: float
     description: str
-    row_idx: int  # номер строки в xlsx (для отладки)
+    row_idx: int  # номер строки в исходной таблице
+    account: Optional[str] = None
+    document_id: Optional[str] = None
 
 
 @dataclass
@@ -40,15 +44,15 @@ class SheetResult:
 
     @property
     def debit(self) -> float:
-        return sum(t.debit for t in self.transactions)
+        return money_sum(t.debit for t in self.transactions)
 
     @property
     def credit(self) -> float:
-        return sum(t.credit for t in self.transactions)
+        return money_sum(t.credit for t in self.transactions)
 
     @property
     def difference(self) -> float:
-        return self.debit - self.credit
+        return (cents(self.debit) - cents(self.credit)) / 100
 
 
 @dataclass
@@ -63,6 +67,8 @@ class AnalysisResult:
 
     # Дубликаты найденные при обработке папки (заполняется дедупликатором)
     deduplicated: list[DeduplicatedRow] = field(default_factory=list)
+    fingerprint: Optional[str] = None
+    possible_duplicate_count: int = 0
 
     @property
     def filename(self) -> str:
@@ -75,7 +81,9 @@ class AnalysisResult:
         'no_data' — открылся, но дебит/кредит не найдены (не выписка/нет операций)."""
         if self.error:
             return "read_error"
-        if self.sheets and all(s.error for s in self.sheets):
+        if not self.deduplicated and not any(
+            not s.error and (s.transactions or s.excluded_rows or s.reconciled is not None) for s in self.sheets
+        ):
             return "no_data"
         return "ok"
 
@@ -89,12 +97,10 @@ class AnalysisResult:
 
     @property
     def reconciled(self) -> Optional[bool]:
-        """Сверка с оборотом банка по файлу: False если хоть один лист не сошёлся;
-        True если хоть один сошёлся и несошедшихся нет; None если сверять не с чем."""
-        flags = [s.reconciled for s in self.sheets if not s.error]
-        if any(f is False for f in flags):
+        flags = [sheet.reconciled for sheet in self.sheets]
+        if False in flags:
             return False
-        if any(f is True for f in flags):
+        if flags and not self.has_errors and all(flag is True for flag in flags):
             return True
         return None
 
@@ -106,15 +112,15 @@ class AnalysisResult:
 
     @property
     def total_debit(self) -> float:
-        return sum(s.debit for s in self.sheets if not s.error)
+        return money_sum(s.debit for s in self.sheets if not s.error)
 
     @property
     def total_credit(self) -> float:
-        return sum(s.credit for s in self.sheets if not s.error)
+        return money_sum(s.credit for s in self.sheets if not s.error)
 
     @property
     def total_difference(self) -> float:
-        return self.total_debit - self.total_credit
+        return (cents(self.total_debit) - cents(self.total_credit)) / 100
 
     @property
     def has_errors(self) -> bool:
@@ -138,15 +144,15 @@ class FolderResult:
 
     @property
     def total_debit(self) -> float:
-        return sum(f.total_debit for f in self.files)
+        return money_sum(f.total_debit for f in self.files)
 
     @property
     def total_credit(self) -> float:
-        return sum(f.total_credit for f in self.files)
+        return money_sum(f.total_credit for f in self.files)
 
     @property
     def total_difference(self) -> float:
-        return self.total_debit - self.total_credit
+        return (cents(self.total_debit) - cents(self.total_credit)) / 100
 
     @property
     def total_deduplicated(self) -> int:
@@ -164,4 +170,4 @@ class FolderResult:
 
     @property
     def raw_total_difference(self) -> float:
-        return self.raw_total_debit - self.raw_total_credit
+        return (cents(self.raw_total_debit) - cents(self.raw_total_credit)) / 100

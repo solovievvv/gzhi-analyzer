@@ -91,11 +91,11 @@ class FilePicker(tk.Frame):
     def _browse(self):
         if self._mode == self.MODE_FILE:
             path = filedialog.askopenfilename(
-                title="Выберите Excel-файл",
-                filetypes=[("Excel файлы", "*.xlsx *.xlsm"), ("Все файлы", "*.*")],
+                title="Выберите выписку",
+                filetypes=[("Выписки", "*.xlsx *.xlsm *.xls *.xml *.docx *.doc *.pdf"), ("Все файлы", "*.*")],
             )
         else:
-            path = filedialog.askdirectory(title="Выберите папку с Excel-файлами")
+            path = filedialog.askdirectory(title="Выберите папку с выписками")
         if path:
             self.path_var.set(path)
 
