@@ -44,6 +44,7 @@ class SheetResult:
     statement_account: Optional[str] = None
     closing_date: Optional[date] = None
     closing_balance_cents: Optional[int] = None
+    deposits: list[TransactionRow] = field(default_factory=list)
 
     @property
     def debit(self) -> float:

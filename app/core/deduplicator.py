@@ -15,7 +15,7 @@ def deduplicate_folder(result: FolderResult) -> FolderResult:
     for file in result.files:
         path = Path(file.filepath)
         relative = str(path.relative_to(result.folderpath))
-        accounts = {row.account for sheet in file.sheets for row in sheet.transactions}
+        accounts = {row.account for sheet in file.sheets for row in sheet.transactions + sheet.deposits}
         scope = next(iter(accounts)) if len(accounts) == 1 and None not in accounts else path.parent
         file_key = (scope, file.fingerprint)
         identical = fingerprints.get(file_key) if file.fingerprint else None
@@ -24,7 +24,8 @@ def deduplicate_folder(result: FolderResult) -> FolderResult:
 
         for sheet in file.sheets:
             kept = []
-            for row in sheet.transactions:
+            deposits = []
+            for index, row in enumerate(sheet.transactions + sheet.deposits):
                 if identical:
                     file.deduplicated.append(DeduplicatedRow(row, relative, identical))
                     continue
@@ -37,7 +38,7 @@ def deduplicate_folder(result: FolderResult) -> FolderResult:
                     weak_key = None
 
                 if row.date and row.account and row.document_id not in (None, "", "-", "—"):
-                    key = (row.account, row.document_id, amounts, " ".join(row.description.casefold().split()))
+                    key = (row.account, row.document_id, amounts, " ".join(row.description.casefold().replace(",", ".").split()))
                     current[key] += 1
                     if current[key] <= seen[key]:
                         file.deduplicated.append(DeduplicatedRow(row, relative, origins[key]))
@@ -46,7 +47,11 @@ def deduplicate_folder(result: FolderResult) -> FolderResult:
 
                 if weak_key in possible:
                     file.possible_duplicate_count += 1
-                kept.append(row)
+                if index < len(sheet.transactions):
+                    kept.append(row)
+                else:
+                    deposits.append(row)
+            sheet.deposits = deposits
             sheet.transactions = kept
 
         if file.fingerprint:

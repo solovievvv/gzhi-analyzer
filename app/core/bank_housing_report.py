@@ -5,47 +5,33 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 import re
-import unicodedata
+
+from app.core.filters import exclusion, mentions_act, repair_decision
+from app.core.housing_report import address_key, normalized as _text
 
 from app.core.models import AnalysisResult, FolderResult
 from app.core.money import cents
 
 
 BANK_FORMULAS = (
-    "Поступления = кредит, списания = дебет. Суммы берутся из операций после фильтра вкладов и обработки дублей.",
-    "* Взносы и оплата капремонта распознаются по назначению платежа. Остальные операции входят только в обороты.",
-    "Остаток показывается на дату исходящего сальдо из выписки. Расхождения и возможные повторы отмечаются для проверки.",
+    "Оплачено = кредит − проценты банка − возвраты − депозиты и вклады. Долг = плановый сбор − оплачено.",
+    "Капремонт по плану расходов — отдельное списание ≥ 30% плана. Без положительного плана — оценка по назначению.",
+    "Обороты включают вклады. Повторы исключены. Прочерк означает отсутствие данных.",
 )
 
-_HOUSE = re.compile(r"(?:^|[\s,])(?:д\.|дом\s+)\s*\d")
-_LOCALITY = re.compile(r"^(?:г\.|город\s+|пгт\.?\s+|с\.|село\s+|п\.|пос[её]лок\s+|дер\.|деревня\s+)")
-_DISTRICT = re.compile(r"(?:р-н|район)$")
-_CAPITAL = re.compile(r"\bкап(?:\.?\s*|итальн\w*\s+)ремонт\w*\b")
-_CONTRIBUTION = re.compile(r"\b(?:взнос\w*|сбор\w*)\b")
-_REPAIR_PAYMENT = re.compile(
-    r"\bоплата\s+(?:за\s+)?(?:(?:выполненн\w*\s+)?работ\w*|кап(?:\.|итальн\w*)?\s*ремонт\w*)\b"
-)
-_EXCLUDED = re.compile(r"\b(?:возврат\w*|перевод\w*|процент\w*|комисси\w*)\b")
+_HOUSE = re.compile(r"(?:^|[\s,])(?:д\.?|дом)\s*\d|(?:ул\.|улица )[^,]+,?\s+\d")
 
 
-def _text(value):
-    return " ".join(unicodedata.normalize("NFC", value).casefold().replace("ё", "е").split())
-
-
-def address_key(address):
-    parts = []
-    for part in _text(address).split(","):
-        part = part.strip()
-        if part.startswith(("респ.", "республика ", "г.п.")) or _DISTRICT.search(part):
-            continue
-        part = re.sub(r"\s*\.\s*", ".", part)
-        parts.append(part)
-    return ", ".join(parts)
-
-
-def _matchable(address):
-    normalized = _text(address)
-    return _HOUSE.search(normalized) and any(_LOCALITY.match(part.strip()) for part in normalized.split(","))
+@dataclass(frozen=True)
+class Detail:
+    address: str
+    date: date | None
+    amount: Decimal
+    reason: str
+    description: str
+    source: str
+    review: bool
+    expense_plan: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +47,20 @@ class BankHouse:
     files_for_review: int
     undated_rows: int
     operations: int
+    collection: Decimal | None
+    expense_plan: Decimal | None
+    interest: Decimal
+    refunds: Decimal
+    deposits: Decimal
+
+    @property
+    def paid(self):
+        return self.contributions if self.operations else None
+
+    @property
+    def debt(self):
+        if self.collection is not None and self.paid is not None:
+            return self.collection - self.paid
 
 
 @dataclass(frozen=True)
@@ -68,9 +68,10 @@ class BankHousingReport:
     houses: tuple[BankHouse, ...]
     first_date: date | None
     last_date: date | None
+    details: tuple[Detail, ...]
 
     def unique_addresses(self):
-        return {address_key(house.address): house for house in self.houses if _matchable(house.address)}
+        return {address_key(house.address): house for house in self.houses if house.address}
 
 
 def _address_from_path(path, root):
@@ -84,10 +85,12 @@ def _address_from_path(path, root):
 def _closing_balance(files, cutoff):
     observations = defaultdict(dict)
     for file in files:
-        if file.has_errors:
+        if file.error:
             return None, None
         for sheet in file.sheets:
-            if not (sheet.transactions or sheet.closing_balance_cents is not None):
+            if sheet.error and sheet.error != "Столбцы 'Дебит' и 'Кредит' не найдены":
+                return None, None
+            if not (sheet.transactions or sheet.deposits or sheet.closing_balance_cents is not None):
                 continue
             account = sheet.statement_account
             date_of_balance = sheet.closing_date
@@ -108,12 +111,13 @@ def _closing_balance(files, cutoff):
         return None, None
     until = next(iter(dates))
     if any(tx.date and tx.date > until and (cutoff is None or tx.date <= cutoff)
-           for file in files for sheet in file.sheets for tx in sheet.transactions):
+           for file in files for sheet in file.sheets for tx in sheet.transactions + sheet.deposits):
         return None, None
     return Decimal(sum(next(iter(values)) for _, values in latest)) / 100, until
 
 
-def build_bank_housing_report(result: AnalysisResult | FolderResult, cutoff: date | None = None):
+def build_bank_housing_report(result: AnalysisResult | FolderResult, cutoff: date | None = None,
+                              collections=None, expenses=None, manual_address=""):
     if isinstance(result, FolderResult):
         files, root = result.files, Path(result.folderpath)
     else:
@@ -121,12 +125,16 @@ def build_bank_housing_report(result: AnalysisResult | FolderResult, cutoff: dat
     groups = defaultdict(list)
     for file in files:
         path = Path(file.filepath)
-        address = _address_from_path(path, root)
+        address = _address_from_path(path, root) or manual_address
         groups[address_key(address)].append((address, file))
 
     report = []
+    details = []
     first = last = None
-    for group in groups.values():
+    for key, group in groups.items():
+        collection = collections.values.get(key) if collections and key else None
+        plan = expenses.values.get(key) if expenses and key else None
+        excluded = defaultdict(int)
         address = group[0][0]
         incoming = outgoing = contributions = repairs = undated = review = operations = 0
         for _, file in group:
@@ -135,7 +143,7 @@ def build_bank_housing_report(result: AnalysisResult | FolderResult, cutoff: dat
             for sheet in file.sheets:
                 if sheet.error:
                     continue
-                for tx in sheet.transactions:
+                for tx in sheet.transactions + sheet.deposits:
                     if tx.date is None:
                         undated += 1
                         if cutoff:
@@ -150,18 +158,36 @@ def build_bank_housing_report(result: AnalysisResult | FolderResult, cutoff: dat
                     incoming += credit
                     outgoing += debit
                     text = _text(tx.description)
-                    if _CAPITAL.search(text) and not _EXCLUDED.search(text):
-                        if _CONTRIBUTION.search(text):
+                    source = f"{file.filename} · {sheet.sheet_name} · {tx.row_idx}"
+                    if credit:
+                        category = exclusion(text)
+                        if category:
+                            excluded[category] += credit
+                        else:
                             contributions += credit
-                        if _REPAIR_PAYMENT.search(text):
+                        check_credit = mentions_act(text)
+                        if category or check_credit:
+                            reason = category or "Взнос"
+                            if check_credit:
+                                reason += " · упоминание КС-2"
+                            details.append(Detail(address, tx.date, Decimal(credit) / 100, reason,
+                                                  tx.description, source, check_credit))
+                    if debit:
+                        value = Decimal(debit) / 100
+                        qualifies, reason, check = repair_decision(text, value, plan)
+                        if qualifies:
                             repairs += debit
-
+                        if qualifies or check or (plan and plan > 0):
+                            details.append(Detail(address, tx.date, value, reason, tx.description, source, check, plan))
         balance, balance_date = (None, None)
-        if address or isinstance(result, AnalysisResult):
+        accounts = {s.statement_account for _, f in group for s in f.sheets if s.transactions or s.deposits}
+        if address or isinstance(result, AnalysisResult) or len(accounts) == 1:
             balance, balance_date = _closing_balance([file for _, file in group], cutoff)
         report.append(BankHouse(address, Decimal(incoming) / 100, Decimal(outgoing) / 100,
                                 Decimal(contributions) / 100, Decimal(repairs) / 100, balance, balance_date,
-                                len(group), review, undated, operations))
+                                len(group), review, undated, operations, collection, plan,
+                                Decimal(excluded["Проценты"]) / 100, Decimal(excluded["Возврат"]) / 100,
+                                Decimal(excluded["Депозит / вклад"]) / 100))
 
     report.sort(key=lambda house: (not house.address, _text(house.address)))
-    return BankHousingReport(tuple(report), first, last)
+    return BankHousingReport(tuple(report), first, last, tuple(details))

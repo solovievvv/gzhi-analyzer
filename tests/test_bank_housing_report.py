@@ -31,7 +31,7 @@ class BankHousingReportTests(unittest.TestCase):
         (house,) = result.houses
         assert house.address == ADDRESS
         assert (house.incoming, house.outgoing) == (Decimal("737.15"), Decimal("305.00"))
-        assert (house.contributions, house.repair_payments) == (Decimal("690.15"), Decimal("300.00"))
+        assert (house.contributions, house.repair_payments) == (Decimal("710.15"), Decimal("300.00"))
         assert (house.balance, house.balance_date) == (Decimal("1000.15"), DAY)
         assert result.unique_addresses()[address_key("г. Казань, ул. Садовая, д. 7")] == house
 

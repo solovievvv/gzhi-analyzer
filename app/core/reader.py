@@ -233,6 +233,13 @@ def _header_columns(sheet, row, debit, credit):
                     fields[i] = cell.column
                     if i == 0:
                         date_priority = priority
+    if fields[2] is None and row > 1:
+        # В двухстрочной форме ФНС «номер» находится под реквизитами документа.
+        parent = ""
+        for cell in sheet[row]:
+            parent = normalized_text(_value(sheet, row - 1, cell.column)) or parent
+            if normalized_text(cell.value) == "номер" and "реквизиты документа" in parent:
+                fields[2] = cell.column
     return fields
 
 
@@ -286,7 +293,14 @@ def _is_numbering(sheet, row, width, debit, credit):
 def _statement_account(sheet, first_header):
     accounts = set()
     for row in range(1, first_header):
-        cells = [str(cell.value or "") for cell in sheet[row]]
+        cells = [str(cell.value) if cell.value is not None else "" for cell in sheet[row]]
+        compact = " ".join(v.strip() for v in cells if v.strip())
+        digits = re.search(r"(?<![0-9] )\b(?:[0-9] ){19}[0-9]\b(?! [0-9]\b)", compact)
+        if digits:
+            context = " ".join(normalized_text(c.value) for i in range(max(1, row-1), min(first_header, row+3))
+                               for c in sheet[i])
+            if "счет" in context or "счёт" in context:
+                accounts.add(digits.group().replace(" ", ""))
         for i, cell in enumerate(cells):
             if _ACCOUNT_HEADER.match(normalized_text(cell)):
                 match = _ACCOUNT_NUMBER.search(cell)
@@ -301,7 +315,13 @@ def _statement_account(sheet, first_header):
 def _statement_end(sheet, first_header):
     dates = set()
     for row in range(1, first_header):
-        text = " ".join(normalized_text(cell.value) for cell in sheet[row])
+        text = " ".join(normalized_text(cell.value) for cell in sheet[row] if normalized_text(cell.value))
+        for cell in sheet[row]:
+            if "дата окончания периода" in normalized_text(cell.value) and row > 1:
+                end = parse_date(_value(sheet, row - 1, cell.column))
+                if end:
+                    dates.add(end)
+        text = text.replace("/", ".").replace(" г по ", " по ")
         for start, end in _STATEMENT_PERIOD.findall(text):
             start_date, end_date = parse_date(start), parse_date(end)
             if start_date and end_date and start_date <= end_date:
@@ -434,13 +454,14 @@ def process_sheet(sheet) -> SheetResult:
             raw_d += d_cents
             raw_c += c_cents
             description = _description(sheet, row, purpose_col, desc_start, width)
-            if is_deposit_transfer(description):
-                result.excluded_rows += 1
-                continue
             doc = _value(sheet, row, doc_col)
             if isinstance(doc, float) and doc.is_integer():
                 doc = int(doc)
-            result.transactions.append(TransactionRow(
+            target = result.transactions
+            if is_deposit_transfer(description):
+                result.excluded_rows += 1
+                target = result.deposits
+            target.append(TransactionRow(
                 date=tx_date,
                 debit=d_cents / 100,
                 credit=c_cents / 100,
@@ -455,6 +476,7 @@ def process_sheet(sheet) -> SheetResult:
         if previous_dated and not dated and opening and closing and declared is not None:
             # Отдельная таблица остатков и оборотов после таблицы операций.
             del result.transactions[initial_rows:]
+            del result.deposits[initial_excluded:]
             result.excluded_rows = initial_excluded
             detached_totals.append(declared)
             continue
@@ -471,6 +493,22 @@ def process_sheet(sheet) -> SheetResult:
         result.closing_balance_cents = next(iter(closing_amounts))
     if has_details:
         summary = _summary_turnover(sheet, headers, max_row, width)
+        if summary and result.closing_date:
+            for header, debit, credit, is_summary in headers:
+                if not is_summary:
+                    continue
+                labels = {normalized_text(c.value): c.column for c in sheet[header]}
+                start = next((col for label, col in labels.items() if "остаток" in label and "на начало" in label), None)
+                end = next((col for label, col in labels.items() if "остаток" in label and "на конец" in label), None)
+                if start and end:
+                    for index in range(header + 1, min(header + 5, max_row + 1)):
+                        values = [amount(_value(sheet, index, col)) for col in (start, debit, credit, end)]
+                        if None in values:
+                            continue
+                        opening, d, c, closing = map(cents, values)
+                        if (d, c) == summary and opening + c - d == closing:
+                            closing_amounts.add(closing)
+            result.closing_balance_cents = next(iter(closing_amounts)) if len(closing_amounts) == 1 else None
         overall_totals = set(detached_totals)
         if summary is not None:
             overall_totals.add(summary)
