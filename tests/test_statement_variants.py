@@ -218,5 +218,52 @@ class StatementVariants(unittest.TestCase):
                     self.assertIs(result.reconciled, True)
 
 
+class ReconciliationRetries(unittest.TestCase):
+    def test_numeric_credit_under_purpose_header_requires_matching_bank_total(self):
+        rows = [
+            ["Дата операции", "Реквизиты документа", None, "Сумма операции", None, "Назначение платежа"],
+            [None, "номер", "дата", "по дебету", "по кредиту"],
+            ["01.01.25", "01", "25", "0-00", None, "150-25", None, "Взносы"],
+            ["02.01.25", "01", "26", "5-00", None, "0-00", None, "Комиссия"],
+            ["Остаток по счету", "Сумма по дебету счета", "Сумма по кредиту счета"],
+            [0, 5, 150.25],
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "bank.xlsx"
+            write_workbook(path, rows)
+            sheet = process_file(str(path)).sheets[0]
+            self.assertTrue(sheet.reconciled)
+            self.assertEqual((sheet.credit, sheet.debit), (150.25, 5))
+            self.assertEqual(sheet.transactions[0].description, "Взносы")
+            rows[-1][-1] = 999
+            write_workbook(path, rows)
+            self.assertFalse(process_file(str(path)).reconciled)
+
+    def test_formula_tail_and_manual_totals_do_not_duplicate_operations(self):
+        from zipfile import ZipFile
+        rows = [
+            ["Дата", "Дебет", "Кредит", "Назначение"],
+            ["01.01.25", None, 150, "Взносы"],
+            ["02.01.25", 5, None, "Комиссия"],
+            [None, "=SUM(B2:B3)", "=SUM(C2:C3)", None, 5],
+            ["Остаток по счету", "Сумма по дебету счета", "Сумма по кредиту счета"],
+            [0, 5, 150],
+        ]
+        with TemporaryDirectory() as directory:
+            original = Path(directory) / "source.xlsx"
+            path = Path(directory) / "with-cache.xlsx"
+            write_workbook(original, rows)
+            with ZipFile(original) as source, ZipFile(path, "w") as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name.endswith("/sheet1.xml"):
+                        data = data.replace(b"</f><v></v>", b"</f><v>5</v>", 1)
+                        data = data.replace(b"</f><v></v>", b"</f><v>150</v>", 1)
+                    target.writestr(name, data)
+            sheet = process_file(str(path)).sheets[0]
+            self.assertTrue(sheet.reconciled)
+            self.assertEqual((sheet.credit, sheet.debit), (150, 5))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,21 @@ class HousingReportTests(unittest.TestCase):
         self.assertEqual(house.incoming, house.paid + house.interest + house.refunds + house.deposits)
         self.assertEqual(exclusion("аванс 30% ндс 20%"), "")
 
+    def test_percentage_in_payment_terms_is_not_bank_interest(self):
+        for text in ("Взнос 30% по договору", "Перечисление 30 % по договору",
+                     "Взносы, НДС 20 процентов", "Перечисление 50 процентов по счёту"):
+            with self.subTest(text=text):
+                self.assertEqual(exclusion(text), "")
+        for text in ("Выплата % по договору", "Перечислены %% по дог. банк. счета",
+                     "Уплачены проценты по вкладу", "Начисление процентов за январь"):
+            with self.subTest(text=text):
+                self.assertEqual(exclusion(text), "Проценты")
+
+    def test_house_suffixes_are_preserved(self):
+        for suffix in ("Г", "Д"):
+            self.assertNotEqual(address_key("ул. Садовая, д. 24 " + suffix), address_key("ул. Садовая, д. 24"))
+            self.assertEqual(address_key("ул. Садовая, д. 24 " + suffix), address_key("Садовая 24" + suffix))
+
     def test_thresholds(self):
         for value in (500000, 599999, 600000, 1000000, 2000000):
             decision, _, _ = repair_decision("по договору", value, 2000000)

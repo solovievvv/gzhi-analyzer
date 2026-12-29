@@ -64,8 +64,10 @@ class HousingReportWindow(tk.Toplevel):
         ttk.Label(content, textvariable=self.plans, style="Muted.TLabel", wraplength=670).pack(anchor="w", pady=(0, 6))
         self.totals = ttk.Frame(content)
         self.totals.pack(fill="x", pady=(0, 8))
-        self.paid = self._total_card(self.totals, "Оплачено по адресам", 0)
-        self.repairs = self._total_card(self.totals, "Капремонт по адресам", 1)
+        self.paid_title = tk.StringVar(value="Оплачено по адресам")
+        self.repairs_title = tk.StringVar(value="Капремонт по адресам")
+        self.paid = self._total_card(self.totals, self.paid_title, 0)
+        self.repairs = self._total_card(self.totals, self.repairs_title, 1)
         self.tabs = ttk.Notebook(content, style="Housing.TNotebook")
         self.tabs.pack(fill="both", expand=True)
         self.formulas = [
@@ -104,7 +106,7 @@ class HousingReportWindow(tk.Toplevel):
         card = tk.Frame(parent, bg=styles.CARD, highlightthickness=1, highlightbackground=styles.BORDER,
                         padx=14, pady=9)
         card.grid(row=0, column=column, sticky="ew", padx=(8 if column else 0, 0))
-        tk.Label(card, text=title, bg=styles.CARD, fg=styles.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(card, textvariable=title, bg=styles.CARD, fg=styles.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
         value = tk.StringVar(value="—")
         tk.Label(card, textvariable=value, bg=styles.CARD, fg=styles.TEXT,
                  font=("Segoe UI", 16, "bold")).pack(anchor="w")
@@ -187,15 +189,21 @@ class HousingReportWindow(tk.Toplevel):
         if report:
             dates = f" · {report.first_date:%d.%m.%Y} – {report.last_date:%d.%m.%Y}" if report.first_date else ""
             self.source.set(f"Выписки · файлов {sum(h.files for h in houses)}{dates}")
+        single_account = False
         can_assign = len(houses) == 1 and (not houses[0].address or self.manual_address)
         if can_assign:
             files = getattr(self.bank_result, "files", [self.bank_result])
             accounts = {s.statement_account for f in files for s in f.sheets if s.transactions or s.deposits}
-            can_assign = len(files) == 1 or len(accounts) == 1 and None not in accounts
+            single_account = len(accounts) == 1 and None not in accounts
+            can_assign = single_account or (len(files) == 1 and accounts == {None})
         self.assign.configure(state="normal" if can_assign else "disabled")
-        addressed = [h for h in houses if h.address and h.operations]
-        self.paid.set(_number(sum(h.paid for h in addressed)) + " ₽" if addressed else "—")
-        self.repairs.set(_number(sum(h.repair_payments for h in addressed)) + " ₽" if addressed else "—")
+        by_account = single_account and not houses[0].address
+        scope = "по счёту" if by_account else "по адресам"
+        self.paid_title.set(f"Оплачено {scope}")
+        self.repairs_title.set(f"Капремонт {scope}")
+        included = [h for h in houses if h.operations and (h.address or by_account)]
+        self.paid.set(_number(sum(h.paid for h in included)) + " ₽" if included else "—")
+        self.repairs.set(_number(sum(h.repair_payments for h in included)) + " ₽" if included else "—")
         for h in houses:
             name = h.address or "Без адреса"
             method = "≥ 30% плана" if h.expense_plan and h.expense_plan > 0 else "По назначению"

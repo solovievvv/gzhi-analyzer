@@ -3,6 +3,9 @@
 
 import sys
 import os
+from runpy import run_path
+
+version = run_path(os.path.join(SPECPATH, "app", "__init__.py"))["__version__"]
 
 block_cipher = None
 
@@ -75,7 +78,7 @@ if sys.platform == 'darwin':
         bundle_identifier='com.gzhi.analyzdebitcredit',
         info_plist={
             'NSHighResolutionCapable': True,
-            'CFBundleShortVersionString': '1.0.0',
-            'CFBundleName': 'Анализ дебита и кредита',
+            'CFBundleShortVersionString': version,
+            'CFBundleName': 'Анализ дебета и кредита',
         },
     )

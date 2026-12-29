@@ -3,6 +3,7 @@ import tkinter.ttk as ttk
 from tkinter import messagebox
 import threading
 
+from app import __version__
 from app.ui import styles
 from app.ui.housing_report_window import HousingReportWindow
 from app.ui.widgets.file_picker import FilePicker
@@ -14,7 +15,7 @@ from app.core.reader import process_file, process_folder
 class AppWindow(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Анализ дебита и кредита")
+        self.title(f"Анализ дебета и кредита · v{__version__}")
         self.geometry("920x620")
         self.minsize(720, 500)
         self.configure(bg=styles.BG)
@@ -28,7 +29,7 @@ class AppWindow(tk.Tk):
         pad.pack(fill="both", expand=True)
 
         # Заголовок
-        tk.Label(pad, text="Анализ дебита и кредита",
+        tk.Label(pad, text=f"Анализ дебета и кредита · v{__version__}",
                  font=("Segoe UI", 13, "bold"),
                  bg=styles.BG, fg=styles.TEXT).pack(anchor="w")
         tk.Label(pad,
@@ -60,9 +61,8 @@ class AppWindow(tk.Tk):
         self.copy_all_btn.pack(side="right")
         ttk.Button(btn_row, text="Отчёты по домам", style="Browse.TButton",
                    command=self._show_housing_report).pack(side="right", padx=(0, 8))
-        tk.Label(btn_row, textvariable=self._status_var,
-                 bg=styles.BG, fg=styles.MUTED,
-                 font=("Segoe UI", 9)).pack(side="left", padx=12)
+        tk.Label(pad, textvariable=self._status_var, anchor="w", justify="left",
+                 bg=styles.BG, fg=styles.MUTED, font=("Segoe UI", 9)).pack(fill="x", pady=(0, 6))
 
         # Карточки
         self.stat_cards = StatCards(pad)
@@ -146,8 +146,8 @@ class AppWindow(tk.Tk):
         if result.total_deduplicated:
             raw_debit = f"{result.raw_total_debit:,.2f}".replace(",", " ").replace(".", ",")
             raw_credit = f"{result.raw_total_credit:,.2f}".replace(",", " ").replace(".", ",")
-            status += (f"\nДо удаления повторов · дебет {raw_debit} · кредит {raw_credit}"
-                       f" · удалено: {result.total_deduplicated}")
+            status += (f" · исключено повторов: {result.total_deduplicated}"
+                       f"\nДо удаления повторов · дебет {raw_debit} · кредит {raw_credit}")
         self._status_var.set(status)
         self.analyze_btn.configure(state="normal")
         self.copy_all_btn.configure(state="normal")

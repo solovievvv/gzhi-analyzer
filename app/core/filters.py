@@ -1,6 +1,7 @@
 """Назначения платежей и взаимоисключающие причины исключения из взносов."""
 import re
 
+_PAYMENT_SHARE = re.compile(r"\d+\s*(?:%(?!%)|процент(?:ов|а)?\b)")
 _INTEREST = re.compile(
     r"\bпроцент(?:ы|ов|ам|ами|а|у|ные|ных)?\b|\bпроц\.|%%|"
     r"(?:выплат\w*|уплачен\w*|начисл\w*|перечислен\w*)\s*%|%\s*по\s+(?:дог|счет|вклад|депоз)"
@@ -10,7 +11,8 @@ _RETURN = re.compile(r"\b(?:возврат\w*|возвр\.|возвращ\w*|в�
 
 
 def is_interest(description):
-    return bool(_INTEREST.search(description.casefold().replace("ё", "е")))
+    text = description.casefold().replace("ё", "е")
+    return bool(_INTEREST.search(_PAYMENT_SHARE.sub(" ", text)))
 
 
 def is_deposit_transfer(description):

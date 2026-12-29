@@ -28,7 +28,7 @@ def address_key(address):
     parts = [p.strip() for p in text.split(",")]
     text = " ".join(p for p in parts if not p.startswith(("респ.", "республика ", "г.п."))
                     and not p.endswith((" р-н", " район")))
-    text = re.sub(r"\b(?:город|г|улица|ул|дом|д)\b[. ]*", " ", text)
+    text = re.sub(r"\b(?:город|г|улица|ул|дом|д)\b[. ]*(?=\w)", " ", text)
     text = re.sub(r"\b(?:проспект|пр-кт|пр-т)\b", "пр-т", text)
     text = re.sub(r"(?<=\d)\s*(?:корпус|корп|к)\.?\s*(?=\d)", "к", text)
     text = re.sub(r"(?<=\d)\s+(?=[а-я]\b)", "", text)

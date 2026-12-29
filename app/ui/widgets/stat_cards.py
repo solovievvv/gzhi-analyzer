@@ -23,7 +23,8 @@ class StatCards(tk.Frame):
         self._build()
 
     def _build(self):
-        for i, title in enumerate(("Дебит", "Кредит", "Разница")):
+        titles = {"Дебит": "Дебет · списано", "Кредит": "Кредит · поступило", "Разница": "Разница · дебет − кредит"}
+        for i, (title, label) in enumerate(titles.items()):
             card = tk.Frame(self, bg=styles.CARD, bd=0,
                             highlightthickness=1,
                             highlightbackground=styles.BORDER)
@@ -38,7 +39,7 @@ class StatCards(tk.Frame):
             header_row = tk.Frame(inner, bg=styles.CARD)
             header_row.pack(fill="x")
 
-            tk.Label(header_row, text=title, bg=styles.CARD,
+            tk.Label(header_row, text=label, bg=styles.CARD,
                      fg=styles.MUTED, font=("Segoe UI", 9)).pack(side="left")
 
             copy_var = tk.StringVar(value=ICON_COPY)

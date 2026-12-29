@@ -13,6 +13,7 @@ import re
 from hashlib import sha256
 import openpyxl
 
+from app.core.grid import GridSheet
 from app.core.models import (
     TransactionRow, SheetResult, AnalysisResult, FolderResult
 )
@@ -546,6 +547,73 @@ def process_sheet(sheet) -> SheetResult:
 
 # ── Обработка файла и папки ───────────────────────────────────────────────────
 
+def _is_total_formula(value):
+    if not isinstance(value, str) or not value.startswith("="):
+        return False
+    references = re.findall(r"[A-Z]+\$?\d+", value, re.I)
+    return len(references) >= 2 and bool(re.search(r"SUM\(|SUBTOTAL\(|[+-]", value, re.I))
+
+
+def _review_mismatch(filepath, sheet, parsed):
+    """Проверяем сдвиг данных и формулы под выпиской только при расхождении с банком."""
+    details = [h for h in table_headers(sheet) if not h[3]]
+    if len(details) != 1:
+        return parsed
+    header, debit, credit, _ = details[0]
+    _, purpose, document = _header_columns(sheet, header, debit, credit)
+    transactions = parsed.transactions + parsed.deposits
+    dated = [tx.row_idx for tx in transactions if tx.date]
+    if not dated:
+        return parsed
+
+    # В некоторых выгрузках в колонке назначения фактически стоит кредит,
+    # а текст операции расположен через пустую колонку справа.
+    if (purpose == credit + 1 and purpose + 2 <= sheet.max_column
+            and not parsed.raw_credit and parsed.declared_credit
+            and all(_is_placeholder(_value(sheet, row, credit)) for row in dated)
+            and all(amount(_value(sheet, row, purpose)) is not None for row in dated)
+            and any(normalized_text(_value(sheet, row, purpose + 2)) for row in dated)):
+        rows = [list(row) for row in sheet.values]
+        for row in dated:
+            values = rows[row - 1]
+            values[credit - 1] = values[purpose - 1]
+            values[purpose - 1] = values[purpose + 1]
+            # Номер документа в этой форме смещён вместе с датой документа.
+            if (document and document + 2 < debit and not parse_date(values[document])
+                    and parse_date(values[document + 1])):
+                values[document - 1] = values[document]
+        candidate = process_sheet(GridSheet(rows, sheet.title))
+        if candidate.reconciled and len(candidate.transactions) + len(candidate.deposits) == len(transactions):
+            return candidate
+
+    last = max(dated)
+    tail = {tx.row_idx for tx in transactions if tx.row_idx > last and not tx.document_id and not tx.description}
+    if not tail:
+        return parsed
+    with open(filepath, "rb") as stream:
+        if stream.read(2) != b"PK":
+            return parsed
+        stream.seek(0)
+        formulas = openpyxl.load_workbook(stream, read_only=True, data_only=False)
+        try:
+            source = formulas[sheet.title]
+            source.reset_dimensions()
+            for index, row in enumerate(source.iter_rows(min_row=last + 1, max_row=max(tail),
+                                                         max_col=max(debit, credit)), last + 1):
+                if index not in tail:
+                    continue
+                values = [row[col - 1].value for col in (debit, credit) if _value(sheet, index, col) is not None]
+                if not values or not all(_is_total_formula(v) for v in values):
+                    return parsed
+        finally:
+            formulas.close()
+    # Сводка может содержать дополнительные вычисления и пометки «счёт», «депозит».
+    rows = [list(row) for row in sheet.values]
+    for index in tail:
+        rows[index - 1] = [None] * sheet.max_column
+    return process_sheet(GridSheet(rows, sheet.title))
+
+
 def process_file(filepath: str) -> AnalysisResult:
     kind = _detect_kind(filepath)
 
@@ -566,7 +634,10 @@ def process_file(filepath: str) -> AnalysisResult:
 
     result = AnalysisResult(filepath=filepath)
     for sheet in wb.worksheets:
-        result.sheets.append(process_sheet(sheet))
+        parsed = process_sheet(sheet)
+        if parsed.reconciled is False:
+            parsed = _review_mismatch(filepath, sheet, parsed)
+        result.sheets.append(parsed)
     return result
 
 
